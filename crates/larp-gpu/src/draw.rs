@@ -478,6 +478,11 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Last indirect arguments (0) / count (1) host copy `(stage_seq, frame,
+    /// address, len, shadow)` cached for exact-query repeats in
+    /// `execute_indirect` (`opt_fast_draw`, non-diagnostics), taken out and put
+    /// back with zero `Arc` clone/drop traffic.
+    last_indirect_shadow: [Option<(u64, u64, u64, u64, std::sync::Arc<crate::shadow::Shadow>)>; 2],
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -806,6 +811,7 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         self.memo.clear();
+        self.last_indirect_shadow = [None, None];
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
@@ -920,6 +926,12 @@ struct Built {
     /// slot of the table.
     owed: u32,
     owing: Vec<u64>,
+    /// Conservative summary of whether any entry in `entries` has
+    /// `Lasts::Counts` or `Lasts::Opening` (maintained in `owe()` and
+    /// `stand()` so `stage_lists` can skip `stand()` when `counts` only moved
+    /// on a category this table does not contain).
+    has_lasts_counts: bool,
+    has_lasts_opening: bool,
     /// By slot of the table, its entry's place in `entries` plus one (0: the
     /// layout names none there).
     at: Vec<u16>,
@@ -1419,15 +1431,24 @@ fn table_constants(
     // closed (announced before, and the list's submission goes behind their
     // copies). The ask for its refresh moves no bytes: the submission reads
     // it as the list's read of that memory.
-    if crate::heapfeed::holds(address, u64::from(size))
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
-        && shadow.fed()
-    {
+    let fed_owned: Option<std::sync::Arc<crate::shadow::Shadow>>;
+    let fed_shadow: Option<&std::sync::Arc<crate::shadow::Shadow>> =
+        if crate::perf_flags::opt_fast_draw() && !cfg!(feature = "diagnostics") {
+            crate::heapfeed::copy_holding(address, u64::from(size))
+        } else if crate::heapfeed::holds(address, u64::from(size)) {
+            fed_owned = memo.find(address, u64::from(size), Asker::Constants).filter(|s| s.fed());
+            fed_owned.as_ref()
+        } else {
+            None
+        };
+    if let Some(shadow) = fed_shadow {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
+            {
+                crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+                drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
+            }
             return Some(Constants::InHeap(units));
         }
         // No heap view: on 256 bytes with the view's room, bound in the card
@@ -2069,6 +2090,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            last_indirect_shadow,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2129,6 +2151,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.clear();
+        *last_indirect_shadow = [None, None];
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2984,6 +3007,7 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        let mut stage_begun = false;
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -3016,7 +3040,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                match self.table_lists(list, t, plan, compute, &mut made) {
+                match self.table_lists(list, t, plan, compute, &mut made, &mut stage_begun) {
                     Some(view) => Some(view),
                     None => {
                         made.clear();
@@ -4865,6 +4889,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
+        stage_begun: &mut bool,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -4876,7 +4901,7 @@ impl State {
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected);
-        let handle = self.stage_lists(list, t, plan, compute, made, lists);
+        let handle = self.stage_lists(list, t, plan, compute, made, stage_begun, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
@@ -4910,6 +4935,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
+        stage_begun: &mut bool,
         (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
@@ -4924,14 +4950,21 @@ impl State {
         let host = heap.host()?;
         let heap_key = std::ptr::from_ref(heap) as usize;
         let staged_here = crate::descriptor::stage::region_in(&host.heap);
+        let fast_draw = crate::perf_flags::opt_fast_draw();
         // Live from here, before any look at a staged view
         // (`crate::descriptor::stage::Live`): what the lists name and made
-        // readable stands while the state stays live.
-        let live = self.live.begin();
-        self.seen.begin(list, live);
-        // The counts the lists stand under, before any record's slot is
-        // loaded: a count that moves after this is found moved at the next
-        // bind.
+        // readable stands while the state stays live. With `opt_fast_draw`,
+        // `live.begin()` and `seen.begin()` are hoisted once per `bind()`,
+        // while epoch counters (`moved` and `*_now`) are still resampled per
+        // stage so earlier stages' actions and concurrent lock openings remain
+        // visible.
+        if !(fast_draw && *stage_begun) {
+            let live = self.live.begin();
+            self.seen.begin(list, live);
+            if fast_draw {
+                *stage_begun = true;
+            }
+        }
         let now = {
             let moved = crate::descriptor::stage::moved();
             self.seen.refreshes_now(list);
@@ -5007,11 +5040,57 @@ impl State {
                 &selected[..]
             };
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
-            let lent = self.lent.take().unwrap_or_default();
-            let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
-            self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
-            stood?;
+            let standing = fast_draw && {
+                let writes = match described {
+                    Described::Persistent(i) => crate::tablefill::writes(i),
+                    _ => 0,
+                };
+                self.built_get(compute, at).is_some_and(|b| {
+                    let stands = b.made
+                        && b.part == self.part
+                        && b.list == list.id()
+                        && b.live == self.live.serial()
+                        && b.heap == heap_key
+                        && b.writes == writes;
+                    if !stands {
+                        return false;
+                    }
+                    if b.counts == now {
+                        !b.owes_any(&reads)
+                    } else if b.counts.moved == now.moved {
+                        let emptied = (b.counts.buffers, b.counts.textures) != (now.buffers, now.textures);
+                        let opened = b.counts.objects != now.objects;
+                        (!emptied || !b.has_lasts_counts)
+                            && (!opened || !b.has_lasts_opening)
+                            && !b.owes_any(&reads)
+                    } else {
+                        false
+                    }
+                })
+            };
+            if standing {
+                let b = self.built_mut(compute, at);
+                if b.counts != now {
+                    if (b.counts.buffers, b.counts.textures) != (now.buffers, now.textures) {
+                        crate::tablefill::add(crate::tablefill::N::Emptied, 1);
+                    }
+                    if b.counts.objects != now.objects {
+                        crate::tablefill::add(crate::tablefill::N::Opened, 1);
+                    }
+                    b.counts = now;
+                }
+                b.found.clear();
+                crate::tablefill::add(crate::tablefill::N::Found, 1);
+                if b.owed == 0 {
+                    crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                }
+            } else {
+                let lent = self.lent.take().unwrap_or_default();
+                let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+                let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+                self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
+                stood?;
+            }
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
@@ -5421,6 +5500,11 @@ impl State {
             worked += 1;
             if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+                match lasts {
+                    Lasts::Counts => built.has_lasts_counts = true,
+                    Lasts::Opening => built.has_lasts_opening = true,
+                    Lasts::List => {}
+                }
                 built.owed -= 1;
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
             }
@@ -5573,6 +5657,13 @@ impl State {
     }
 
     /// The list at `at`, which [`State::built_mut`] has made.
+    fn built_get(&self, compute: bool, at: At) -> Option<&Built> {
+        match at {
+            At::Slot(slot) => Some(&self.table_slots.get(usize::from(compute))?.get(usize::from(slot))?.built),
+            At::Persistent(i) => self.persistent.get(i as usize).map(|b| &**b),
+        }
+    }
+
     fn built_ref(&self, compute: bool, at: At) -> &Built {
         match at {
             At::Slot(slot) => &self.table_slots[usize::from(compute)][usize::from(slot)].built,
@@ -6516,20 +6607,89 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
-            why("arguments outside title buffers");
-            return false;
+        let fast_indirect = crate::perf_flags::opt_fast_draw() && !cfg!(feature = "diagnostics");
+        let (stage_seq, frame) = if fast_indirect {
+            (crate::descriptor::stage::seq(), crate::frame::current())
+        } else {
+            (0, 0)
         };
-        let counter = match count {
-            Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
-                Some(s) => Some((s, at)),
-                None => {
-                    why("count outside title buffers");
-                    return false;
+        let args_fed = if fast_indirect {
+            crate::heapfeed::copy_holding(arguments, len)
+        } else {
+            None
+        };
+        let args_slot = if args_fed.is_some() {
+            None
+        } else if fast_indirect {
+            let cached = self.last_indirect_shadow[0]
+                .take_if(|(seq, fr, a, l, _)| *seq == stage_seq && *fr == frame && *a == arguments && *l == len);
+            let found = match cached {
+                Some(entry) => {
+                    entry.4.used_again();
+                    Some(entry)
                 }
-            },
-            None => None,
+                None => self.memo.find(arguments, len, Asker::Indirect).map(|sh| {
+                    (stage_seq, frame, arguments, len, sh)
+                }),
+            };
+            if found.is_none() {
+                why("arguments outside title buffers");
+                return false;
+            }
+            found
+        } else {
+            let Some(sh) = self.memo.find(arguments, len, Asker::Indirect) else {
+                why("arguments outside title buffers");
+                return false;
+            };
+            Some((0, 0, 0, 0, sh))
         };
+        let (counter_fed, counter_slot) = match count {
+            Some(at) => {
+                let fed = if fast_indirect {
+                    crate::heapfeed::copy_holding(at, 4)
+                } else {
+                    None
+                };
+                if fed.is_some() {
+                    (fed.map(|s| (s, at)), None)
+                } else if fast_indirect {
+                    let cached = self.last_indirect_shadow[1]
+                        .take_if(|(seq, fr, a, l, _)| *seq == stage_seq && *fr == frame && *a == at && *l == 4);
+                    let found = match cached {
+                        Some(entry) => {
+                            entry.4.used_again();
+                            Some(entry)
+                        }
+                        None => self.memo.find(at, 4, Asker::Indirect).map(|sh| {
+                            (stage_seq, frame, at, 4, sh)
+                        }),
+                    };
+                    match found {
+                        Some(entry) => (None, Some((entry, at))),
+                        None => {
+                            if let Some(slot) = args_slot {
+                                self.last_indirect_shadow[0] = Some(slot);
+                            }
+                            why("count outside title buffers");
+                            return false;
+                        }
+                    }
+                } else {
+                    match self.memo.find(at, 4, Asker::Indirect) {
+                        Some(sh) => (None, Some(((0, 0, 0, 0, sh), at))),
+                        None => {
+                            why("count outside title buffers");
+                            return false;
+                        }
+                    }
+                }
+            }
+            None => (None, None),
+        };
+        let args: &std::sync::Arc<crate::shadow::Shadow> = args_fed.unwrap_or_else(|| &args_slot.as_ref().unwrap().4);
+        let counter: Option<(&std::sync::Arc<crate::shadow::Shadow>, u64)> =
+            counter_fed.or_else(|| counter_slot.as_ref().map(|(e, at)| (&e.4, *at)));
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()
@@ -6555,8 +6715,8 @@ impl State {
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
-            if let Some((s, at)) = &counter {
-                s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
+            if let Some((s, at)) = counter {
+                s.refresh(list, at, 4, Ask::sized(Who::Indirect, 4));
             }
             // The title's own record is executed where it is, in its host
             // copy: an indirect execution as the title made it. By the
@@ -6665,6 +6825,14 @@ impl State {
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+        if fast_indirect {
+            if let Some(slot) = args_slot {
+                self.last_indirect_shadow[0] = Some(slot);
+            }
+            if let Some((entry, _)) = counter_slot {
+                self.last_indirect_shadow[1] = Some(entry);
+            }
+        }
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -6890,18 +7058,39 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
-    /// Sets `owed` and `owing` by the entries that are [`OWED`].
+    /// Sets `owed`, `owing`, and `has_lasts_*` by the entries in `self.entries`.
     fn owe(&mut self) {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
+        self.has_lasts_counts = false;
+        self.has_lasts_opening = false;
         for &e in &self.entries {
+            match Lasts::of(e) {
+                Lasts::Counts => self.has_lasts_counts = true,
+                Lasts::Opening => self.has_lasts_opening = true,
+                Lasts::List => {}
+            }
             if e & OWED != 0 {
                 let k = (e & crate::tablefill::INDEX) as usize;
                 self.owing[k / 64] |= 1 << (k % 64);
                 self.owed += 1;
             }
         }
+    }
+
+    /// Whether any entry that `reads` accesses is currently marked `OWED`.
+    #[inline]
+    fn owes_any(&self, reads: &Reads<'_>) -> bool {
+        if self.owed == 0 {
+            return false;
+        }
+        for at in 0..self.owing.len().min(reads.bits.len()) {
+            if (self.owing[at] & reads.bits[at]) != 0 {
+                return true;
+            }
+        }
+        reads.picks.iter().any(|&k| !reads.names(k) && self.owes(k))
     }
 
     /// Whether the entry at slot `k` of the table is owed.
