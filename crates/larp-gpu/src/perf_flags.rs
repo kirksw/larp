@@ -47,3 +47,13 @@ pub(crate) fn opt_release_held() -> bool {
         "non-blocking release_held + bounded COM reaper",
     )
 }
+
+#[inline]
+pub(crate) fn opt_fast_draw() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_FAST_DRAW",
+        "draw-bind standing fast-path, per-bind counts hoist, fed-heap CBV & indirect Arc caching",
+    )
+}
