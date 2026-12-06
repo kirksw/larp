@@ -1371,8 +1371,22 @@ pub(crate) struct Record {
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
+    staged_record_from(read_record::<8>(handle))
+}
+
+/// [`staged_record`] decoded from an already-read 32-byte record snapshot.
+pub(crate) fn staged_record_from(words: [u32; 8]) -> Option<Record> {
+    let [tag, i, generation, a, b, c, d, e] = words;
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
+/// [`view`] decoded from an already-read 32-byte record snapshot.
+pub(crate) fn view_from(words: [u32; 8]) -> Option<View> {
+    let [tag, i, generation, ..] = words;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    view_at(i, generation)
 }
 
 /// A description of `N` words, if the title passes one.
